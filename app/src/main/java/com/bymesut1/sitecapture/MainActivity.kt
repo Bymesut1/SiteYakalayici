@@ -2,18 +2,25 @@ package com.bymesut1.sitecapture
 
 import android.Manifest
 import android.app.Activity
+import android.app.AlertDialog
 import android.content.ContentValues
 import android.content.pm.PackageManager
+import android.content.res.ColorStateList
 import android.graphics.Bitmap
 import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.RippleDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import android.os.Handler
 import android.os.Looper
+import android.os.Message
 import android.provider.MediaStore
 import android.text.InputType
+import android.text.TextUtils
 import android.util.Base64
 import android.view.View
 import android.view.ViewGroup
@@ -30,6 +37,7 @@ import android.webkit.WebViewClient
 import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
@@ -91,28 +99,42 @@ class SiteData(val host: String, private val file: File) {
 
 class Resp(val code: Int, val headers: String, val body: ByteArray, val err: String? = null)
 
+/** Bir tarayıcı sekmesi. */
+class Tab(val web: WebView) {
+    @Volatile
+    var host = ""
+
+    @Volatile
+    var pageUrl = ""
+
+    @Volatile
+    var allowCrossUntil = 0L
+    var title = ""
+    var fallback = false
+}
+
 class MainActivity : Activity() {
 
     private val MP = ViewGroup.LayoutParams.MATCH_PARENT
     private val WC = ViewGroup.LayoutParams.WRAP_CONTENT
 
-    private lateinit var web: WebView
     private lateinit var urlBox: EditText
     private lateinit var status: TextView
     private lateinit var doneBtn: Button
+    private lateinit var lockBtn: Button
     private lateinit var root: LinearLayout
     private lateinit var fullFrame: FrameLayout
+    private lateinit var container: FrameLayout
+    private lateinit var tabRow: LinearLayout
+    private lateinit var cur: Tab
+
+    private val tabs = ArrayList<Tab>()
+    private var lockOn = true
+    private val prefs by lazy { getSharedPreferences("sy", MODE_PRIVATE) }
 
     private val ui = Handler(Looper.getMainLooper())
     private val sites = HashMap<String, SiteData>()
-
-    @Volatile
-    private var siteHost = ""
-
-    @Volatile
-    private var pageUrl = ""
     private var ua = ""
-    private var useFallbackInject = false
 
     private var customView: View? = null
     private var customCb: WebChromeClient.CustomViewCallback? = null
@@ -120,6 +142,7 @@ class MainActivity : Activity() {
     private val skipExt = setOf("png", "jpg", "jpeg", "gif", "webp", "svg", "ico", "css", "woff", "woff2", "ttf", "otf", "avif", "bmp")
     private val videoExt = setOf("mp4", "webm", "mkv", "mp3", "m4a", "mov", "flv")
     private val subExt = setOf("vtt", "srt", "ass", "ssa")
+    private val engines = listOf("google.", "bing.com", "duckduckgo.com", "yandex.", "yahoo.")
     private val junkJs = listOf(
         "google", "gstatic", "facebook", "doubleclick", "analytics", "cloudflareinsights", "histats",
         "yandex", "jquery", "bootstrap", "googletagmanager", "adsbygoogle", "popper", "fontawesome",
@@ -127,13 +150,53 @@ class MainActivity : Activity() {
     )
 
     private val refresh = Runnable {
-        val s = site()
-        status.text = if (s == null) {
-            "Bir siteye gir, her kaynağı bir kez aç, sonunda İŞLEM TAMAM'a bas"
-        } else {
-            "${s.host} | medya:${s.count("MEDYA")} tık:${s.count("TIKLAMA")} çözülen:${s.count("COZULEN")} snap:${s.count("SNAPSHOT")}"
+        if (::cur.isInitialized) {
+            val s = siteOf(cur)
+            status.text = if (s == null) {
+                "Bir siteye gir, her kaynağı bir kez aç, sonunda İŞLEM TAMAM'a bas"
+            } else {
+                "${s.host} | medya:${s.count("MEDYA")} tık:${s.count("TIKLAMA")} çözülen:${s.count("COZULEN")} altyazı:${s.count("_SUB")} snap:${s.count("SNAPSHOT")}"
+            }
         }
     }
+
+    // ---------- Görünüm yardımcıları ----------
+
+    private fun dp(i: Int): Int = (i * resources.displayMetrics.density).toInt()
+
+    private fun bg(color: Int, r: Int): GradientDrawable = GradientDrawable().apply {
+        setColor(color)
+        cornerRadius = dp(r).toFloat()
+    }
+
+    private fun ripple(hex: String, r: Int = 12): RippleDrawable =
+        RippleDrawable(ColorStateList.valueOf(Color.parseColor("#55FFFFFF")), bg(Color.parseColor(hex), r), null)
+
+    private fun lp(w: Int, h: Int, weight: Float = 0f, m: Int = 3): LinearLayout.LayoutParams =
+        LinearLayout.LayoutParams(w, h, weight).apply { setMargins(dp(m), dp(m), dp(m), dp(m)) }
+
+    private fun fancyBtn(label: String, hex: String, onClick: () -> Unit): Button = Button(this).apply {
+        text = label
+        isAllCaps = false
+        setTextColor(Color.WHITE)
+        typeface = Typeface.DEFAULT_BOLD
+        textSize = 13f
+        background = ripple(hex)
+        stateListAnimator = null
+        minHeight = 0
+        minimumHeight = 0
+        minWidth = 0
+        minimumWidth = 0
+        setPadding(dp(12), dp(8), dp(12), dp(8))
+        setOnClickListener { onClick() }
+    }
+
+    private fun updateLockBtn() {
+        lockBtn.text = if (lockOn) "🔒 Kilit: AÇIK" else "🔓 Kilit: KAPALI"
+        lockBtn.background = ripple(if (lockOn) "#7E57C2" else "#90A4AE")
+    }
+
+    // ---------- Yaşam döngüsü ----------
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -143,9 +206,10 @@ class MainActivity : Activity() {
             requestPermissions(arrayOf(Manifest.permission.WRITE_EXTERNAL_STORAGE), 1)
         }
         buildUi()
-        setupWeb()
-        scheduleRefresh()
-        web.loadUrl("https://www.google.com")
+        val t = newTab()
+        tabs.add(t)
+        switchTo(t)
+        t.web.loadUrl("https://www.google.com")
     }
 
     private fun buildUi() {
@@ -155,33 +219,69 @@ class MainActivity : Activity() {
             textSize = 14f
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
             imeOptions = EditorInfo.IME_ACTION_GO
+            background = bg(Color.WHITE, 10)
+            setPadding(dp(10), dp(8), dp(10), dp(8))
             setOnEditorActionListener { _, _, _ -> go(); true }
         }
-        val goBtn = Button(this).apply {
-            text = "Git"
-            setOnClickListener { go() }
-        }
-        val topBar = LinearLayout(this).apply {
+        val goBtn = fancyBtn("Git ➜", "#2E9E5B") { go() }
+        val urlRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            addView(urlBox, LinearLayout.LayoutParams(0, WC, 1f))
-            addView(goBtn, LinearLayout.LayoutParams(WC, WC))
+            addView(urlBox, lp(0, WC, 1f))
+            addView(goBtn, lp(WC, WC))
         }
-        web = WebView(this)
+
+        val histBtn = fancyBtn("🕘 Geçmiş", "#F29D38") { showHistory() }
+        lockBtn = fancyBtn("", "#7E57C2") {
+            lockOn = !lockOn
+            updateLockBtn()
+        }
+        updateLockBtn()
+        val newBtn = fancyBtn("＋ Sekme", "#2979FF") {
+            val t = openBackground(null)
+            if (t != null) {
+                switchTo(t)
+                t.web.loadUrl("https://www.google.com")
+            } else {
+                Toast.makeText(this, "En fazla 10 sekme", Toast.LENGTH_SHORT).show()
+            }
+        }
+        val reloadBtn = fancyBtn("⟳", "#00ACC1") { cur.web.reload() }
+        val actionRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            addView(histBtn, lp(0, WC, 1f))
+            addView(lockBtn, lp(0, WC, 1.3f))
+            addView(newBtn, lp(0, WC, 1f))
+            addView(reloadBtn, lp(0, WC, 0.5f))
+        }
+
+        tabRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val tabScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            addView(tabRow)
+        }
+
+        container = FrameLayout(this).apply { setBackgroundColor(Color.WHITE) }
+
         status = TextView(this).apply {
             textSize = 12f
-            setPadding(16, 8, 16, 0)
+            setTextColor(Color.parseColor("#37474F"))
+            setPadding(dp(8), dp(4), dp(8), 0)
         }
-        doneBtn = Button(this).apply {
-            text = "✔ İŞLEM TAMAM (raporu kaydet)"
-            setOnClickListener { finishSite() }
+        doneBtn = fancyBtn("✔ İŞLEM TAMAM (raporu kaydet)", "#00B85C") { finishSite() }.apply {
+            textSize = 16f
+            setPadding(dp(12), dp(14), dp(12), dp(14))
         }
+
         root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             fitsSystemWindows = true
-            addView(topBar, LinearLayout.LayoutParams(MP, WC))
-            addView(web, LinearLayout.LayoutParams(MP, 0, 1f))
+            setBackgroundColor(Color.parseColor("#EAF0F7"))
+            addView(urlRow, LinearLayout.LayoutParams(MP, WC))
+            addView(actionRow, LinearLayout.LayoutParams(MP, WC))
+            addView(tabScroll, LinearLayout.LayoutParams(MP, WC))
+            addView(container, LinearLayout.LayoutParams(MP, 0, 1f))
             addView(status, LinearLayout.LayoutParams(MP, WC))
-            addView(doneBtn, LinearLayout.LayoutParams(MP, WC))
+            addView(doneBtn, lp(MP, WC, 0f, 4))
         }
         fullFrame = FrameLayout(this).apply {
             setBackgroundColor(Color.BLACK)
@@ -193,8 +293,12 @@ class MainActivity : Activity() {
         })
     }
 
-    private fun setupWeb() {
-        web.settings.apply {
+    // ---------- Sekmeler ----------
+
+    private fun newTab(): Tab {
+        val w = WebView(this)
+        val t = Tab(w)
+        w.settings.apply {
             javaScriptEnabled = true
             domStorageEnabled = true
             databaseEnabled = true
@@ -202,47 +306,79 @@ class MainActivity : Activity() {
             mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
             useWideViewPort = true
             loadWithOverviewMode = true
-            javaScriptCanOpenWindowsAutomatically = false
-            setSupportMultipleWindows(false)
+            javaScriptCanOpenWindowsAutomatically = true
+            setSupportMultipleWindows(true)
         }
-        ua = web.settings.userAgentString
+        if (ua.isEmpty()) ua = w.settings.userAgentString
         CookieManager.getInstance().setAcceptCookie(true)
-        CookieManager.getInstance().setAcceptThirdPartyCookies(web, true)
-        web.addJavascriptInterface(Bridge(), "Cap")
+        CookieManager.getInstance().setAcceptThirdPartyCookies(w, true)
+        w.addJavascriptInterface(Bridge(t), "Cap")
 
         if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
-            WebViewCompat.addDocumentStartJavaScript(web, CapScript.JS, setOf("*"))
+            WebViewCompat.addDocumentStartJavaScript(w, CapScript.JS, setOf("*"))
         } else {
-            useFallbackInject = true
+            t.fallback = true
         }
 
-        web.webViewClient = object : WebViewClient() {
+        w.webViewClient = object : WebViewClient() {
             override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
                 if (url != null) {
-                    urlBox.setText(url)
                     val h = hostOf(url)
-                    if (h.isNotEmpty()) siteHost = h
-                    pageUrl = url
+                    if (h.isNotEmpty()) t.host = h
+                    t.pageUrl = url
+                    if (t === cur) urlBox.setText(url)
                 }
-                if (useFallbackInject) view.evaluateJavascript(CapScript.JS, null)
+                if (t.fallback) view.evaluateJavascript(CapScript.JS, null)
+                renderTabs()
                 scheduleRefresh()
+            }
+
+            override fun onPageFinished(view: WebView, url: String?) {
+                t.title = view.title ?: ""
+                if (url != null) addHistory(t.title, url)
+                renderTabs()
             }
 
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
                 val sch = request.url.scheme ?: ""
-                return !(sch == "http" || sch == "https")
+                if (sch != "http" && sch != "https") return true
+                if (!request.isForMainFrame) return false
+                val target = hostOf(request.url.toString())
+                val now = System.currentTimeMillis()
+                if (lockOn && t.host.isNotEmpty() && target.isNotEmpty() && now > t.allowCrossUntil &&
+                    root(target) != root(t.host) && engines.none { t.host.contains(it) }
+                ) {
+                    val bt = openBackground(request.url.toString())
+                    Toast.makeText(
+                        this@MainActivity,
+                        if (bt != null) "Başka siteye gidiyordu, arka sekmede açıldı: $target" else "Başka siteye gidiş engellendi: $target",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                    return true
+                }
+                return false
             }
 
             override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
                 try {
-                    onRequest(request)
+                    onRequest(t, request)
                 } catch (_: Exception) {
                 }
                 return null
             }
         }
 
-        web.webChromeClient = object : WebChromeClient() {
+        w.webChromeClient = object : WebChromeClient() {
+            override fun onCreateWindow(view: WebView?, isDialog: Boolean, isUserGesture: Boolean, resultMsg: Message?): Boolean {
+                val msg = resultMsg ?: return false
+                val bt = openBackground(null) ?: return false
+                bt.allowCrossUntil = System.currentTimeMillis() + 60000
+                val tr = msg.obj as? WebView.WebViewTransport ?: return false
+                tr.webView = bt.web
+                msg.sendToTarget()
+                return true
+            }
+
             override fun onShowCustomView(view: View?, callback: CustomViewCallback?) {
                 if (view == null) return
                 customView = view
@@ -261,7 +397,129 @@ class MainActivity : Activity() {
                 root.visibility = View.VISIBLE
             }
         }
+        return t
     }
+
+    /** Arka planda yeni sekme açar (aktif sekme değişmez). */
+    private fun openBackground(url: String?): Tab? {
+        if (tabs.size >= 10) return null
+        val t = newTab()
+        tabs.add(t)
+        if (url != null) {
+            t.allowCrossUntil = System.currentTimeMillis() + 15000
+            t.web.loadUrl(url)
+        }
+        renderTabs()
+        return t
+    }
+
+    private fun switchTo(t: Tab) {
+        cur = t
+        container.removeAllViews()
+        (t.web.parent as? ViewGroup)?.removeView(t.web)
+        container.addView(t.web, FrameLayout.LayoutParams(MP, MP))
+        urlBox.setText(t.pageUrl)
+        renderTabs()
+        scheduleRefresh()
+    }
+
+    private fun closeTab(t: Tab) {
+        val idx = tabs.indexOf(t)
+        if (idx < 0) return
+        tabs.removeAt(idx)
+        t.web.stopLoading()
+        (t.web.parent as? ViewGroup)?.removeView(t.web)
+        t.web.destroy()
+        if (tabs.isEmpty()) {
+            val nt = newTab()
+            tabs.add(nt)
+            switchTo(nt)
+            nt.web.loadUrl("https://www.google.com")
+        } else if (t === cur) {
+            switchTo(tabs[minOf(idx, tabs.size - 1)])
+        } else {
+            renderTabs()
+        }
+    }
+
+    private fun renderTabs() {
+        if (!::tabRow.isInitialized) return
+        tabRow.removeAllViews()
+        for (t in tabs.toList()) {
+            val active = t === cur
+            val label = TextView(this).apply {
+                text = if (t.host.isNotEmpty()) t.host else "Yeni"
+                setTextColor(if (active) Color.WHITE else Color.parseColor("#37474F"))
+                textSize = 12f
+                maxLines = 1
+                maxWidth = dp(130)
+                ellipsize = TextUtils.TruncateAt.END
+                setPadding(dp(10), dp(6), dp(6), dp(6))
+                setOnClickListener { switchTo(t) }
+            }
+            val close = TextView(this).apply {
+                text = "✕"
+                setTextColor(if (active) Color.WHITE else Color.parseColor("#C62828"))
+                textSize = 12f
+                setPadding(dp(6), dp(6), dp(10), dp(6))
+                setOnClickListener { closeTab(t) }
+            }
+            val chip = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                background = bg(Color.parseColor(if (active) "#3F51B5" else "#CFD8DC"), 16)
+                addView(label)
+                addView(close)
+            }
+            tabRow.addView(chip, lp(WC, WC, 0f, 3))
+        }
+    }
+
+    // ---------- Geçmiş ----------
+
+    private fun loadHistory(): JSONArray = try {
+        JSONArray(prefs.getString("hist", "[]"))
+    } catch (_: Exception) {
+        JSONArray()
+    }
+
+    private fun addHistory(title: String, url: String) {
+        if (!url.startsWith("http")) return
+        try {
+            val old = loadHistory()
+            val out = JSONArray()
+            out.put(JSONObject().put("t", title).put("u", url))
+            for (i in 0 until old.length()) {
+                val o = old.getJSONObject(i)
+                if (o.optString("u") != url && out.length() < 300) out.put(o)
+            }
+            prefs.edit().putString("hist", out.toString()).apply()
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun showHistory() {
+        val arr = loadHistory()
+        if (arr.length() == 0) {
+            Toast.makeText(this, "Geçmiş boş", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val items = Array(arr.length()) { i ->
+            val o = arr.getJSONObject(i)
+            (o.optString("t").ifEmpty { "(başlıksız)" }) + "\n" + o.optString("u")
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Geçmiş")
+            .setItems(items) { _, i ->
+                val u = arr.getJSONObject(i).optString("u")
+                cur.allowCrossUntil = System.currentTimeMillis() + 15000
+                cur.web.loadUrl(u)
+            }
+            .setNeutralButton("Temizle") { _, _ -> prefs.edit().remove("hist").apply() }
+            .setNegativeButton("Kapat", null)
+            .show()
+    }
+
+    // ---------- Gezinme ----------
 
     private fun go() {
         var t = urlBox.text.toString().trim()
@@ -269,17 +527,20 @@ class MainActivity : Activity() {
         t = if (t.startsWith("http://") || t.startsWith("https://")) t
         else if (t.contains(" ") || !t.contains(".")) "https://www.google.com/search?q=" + Uri.encode(t)
         else "https://$t"
-        web.loadUrl(t)
-        web.requestFocus()
+        cur.allowCrossUntil = System.currentTimeMillis() + 15000
+        cur.web.loadUrl(t)
+        cur.web.requestFocus()
         (getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager).hideSoftInputFromWindow(urlBox.windowToken, 0)
     }
 
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
         if (customView != null) {
-            web.webChromeClient?.onHideCustomView()
-        } else if (web.canGoBack()) {
-            web.goBack()
+            cur.web.webChromeClient?.onHideCustomView()
+        } else if (cur.web.canGoBack()) {
+            cur.web.goBack()
+        } else if (tabs.size > 1) {
+            closeTab(cur)
         } else {
             @Suppress("DEPRECATION")
             super.onBackPressed()
@@ -290,10 +551,12 @@ class MainActivity : Activity() {
 
     private fun hostOf(u: String): String = Uri.parse(u).host?.removePrefix("www.") ?: ""
 
+    private fun root(h: String): String = h.split(".").takeLast(2).joinToString(".")
+
     private fun ts(): String = SimpleDateFormat("HH:mm:ss", Locale.US).format(Date())
 
-    private fun site(): SiteData? = synchronized(sites) {
-        val h = siteHost
+    private fun siteOf(t: Tab): SiteData? = synchronized(sites) {
+        val h = t.host
         if (h.isEmpty()) null
         else sites.getOrPut(h) {
             SiteData(h, File(filesDir, "cap_" + h.replace(Regex("[^a-zA-Z0-9.-]"), "_") + ".log"))
@@ -305,21 +568,21 @@ class MainActivity : Activity() {
         ui.postDelayed(refresh, 400)
     }
 
-    private fun onRequest(r: WebResourceRequest) {
+    private fun onRequest(t: Tab, r: WebResourceRequest) {
         val u = r.url.toString()
         if (r.isForMainFrame) {
             val h = hostOf(u)
-            if (h.isNotEmpty()) siteHost = h
-            pageUrl = u
-            val s0 = site()
+            if (h.isNotEmpty()) t.host = h
+            t.pageUrl = u
+            val s0 = siteOf(t)
             s0?.add("NAVIGASYON", "${ts()} ${r.method} $u")
             if (r.method == "GET" && s0 != null && s0.once("N$u")) s0.add("_NAV", u)
         }
-        val s = site() ?: return
+        val s = siteOf(t) ?: return
         val low = u.lowercase(Locale.ROOT)
         val path = (r.url.path ?: "").lowercase(Locale.ROOT)
         val ext = path.substringAfterLast('.', "")
-        val ref = r.requestHeaders["Referer"] ?: pageUrl
+        val ref = r.requestHeaders["Referer"] ?: t.pageUrl
         fun hdr() = r.requestHeaders.entries.joinToString("\n") { "  ${it.key}: ${it.value}" }
 
         when {
@@ -334,7 +597,10 @@ class MainActivity : Activity() {
                 if (s.once("V$u")) s.add("MEDYA", "[VIDEO DOSYASI] ${ts()} ${r.method}\n$u\nRequest headers:\n${hdr()}")
             }
             ext in subExt -> {
-                if (s.once("S$u")) s.add("MEDYA", "[ALTYAZI] ${ts()}\n$u\nReferer: $ref")
+                if (s.once("S$u")) {
+                    s.add("MEDYA", "[ALTYAZI] ${ts()}\n$u\nReferer: $ref")
+                    s.add("_SUB", u + "\t" + ref)
+                }
             }
             ext == "key" -> {
                 if (s.once("K$u")) s.add("MEDYA", "[KEY] ${ts()}\n$u\nReferer: $ref")
@@ -357,10 +623,10 @@ class MainActivity : Activity() {
         scheduleRefresh()
     }
 
-    inner class Bridge {
+    inner class Bridge(private val tab: Tab) {
         @JavascriptInterface
         fun emit(type: String, json: String) {
-            val s = site() ?: return
+            val s = siteOf(tab) ?: return
             try {
                 val o = JSONObject(json)
                 val sec = when (type) {
@@ -371,6 +637,8 @@ class MainActivity : Activity() {
                     "decode", "atob" -> "COZULEN"
                     "open" -> "POPUP"
                     "snap" -> "SNAPSHOT"
+                    "navmap" -> "SITE_HARITASI"
+                    "subtitle" -> "ALTYAZI"
                     else -> return
                 }
                 val key = type + json.hashCode()
@@ -378,6 +646,10 @@ class MainActivity : Activity() {
                 if (type == "iframe") {
                     val src = o.optString("src")
                     if (src.startsWith("http")) s.add("_IF", src + "\t" + o.optString("page"))
+                }
+                if (type == "subtitle") {
+                    val src = o.optString("src")
+                    if (src.startsWith("http")) s.add("_SUB", src + "\t" + o.optString("frame"))
                 }
                 val head = if (type == "video") "[VIDEO ELEMANI] ${ts()}\n" else "${ts()}\n"
                 s.add(sec, head + pretty(o, ""))
@@ -419,18 +691,20 @@ class MainActivity : Activity() {
     // ---------- İşlem tamam ----------
 
     private fun finishSite() {
-        val s = site()
+        val t = cur
+        val s = siteOf(t)
         if (s == null) {
             Toast.makeText(this, "Önce bir siteye gir", Toast.LENGTH_SHORT).show()
             return
         }
         val host = s.host
-        status.text = "Rapor hazırlanıyor (ham HTML, JS, m3u8, anahtarlar indiriliyor ve çözülüyor)…"
+        val page = t.pageUrl
+        status.text = "Rapor hazırlanıyor (ham HTML, JS, m3u8, altyazı indiriliyor ve çözülüyor)…"
         doneBtn.isEnabled = false
         Thread {
             var msg: String
             try {
-                val txt = buildReport(s)
+                val txt = buildReport(s, page)
                 val name = "CS_${host}_${SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())}.txt"
                 val path = saveToDownloads(name, txt)
                 s.clear()
@@ -447,26 +721,28 @@ class MainActivity : Activity() {
         }.start()
     }
 
-    private fun buildReport(s: SiteData): String {
+    private fun buildReport(s: SiteData, page: String): String {
         val sb = StringBuilder()
         val decSources = ArrayList<Pair<String, String>>()
         fun h(t: String) {
             sb.append("\n\n################ ").append(t).append(" ################\n")
         }
         sb.append("===== CLOUDSTREAM SİTE ANALİZ RAPORU =====\n")
-        sb.append("Site: ${s.host}\nSon sayfa: $pageUrl\nTarih: ${Date()}\nUser-Agent: $ua\n")
+        sb.append("Site: ${s.host}\nSon sayfa: $page\nTarih: ${Date()}\nUser-Agent: $ua\n")
         sb.append("Cookie (site): ${CookieManager.getInstance().getCookie("https://" + s.host) ?: "-"}\n")
         sb.append("NOT: 'HAM HTML' bölümü sunucunun düz döndürdüğü HTML'dir (CloudStream/Jsoup'un göreceği), 'RENDERED HTML' ise JS çalıştıktan sonraki sayfadır.\n")
 
         val order = listOf(
             "NAVIGASYON" to "1) NAVİGASYON (gidilen sayfalar, POST'lar)",
             "TIKLAMA" to "2) TIKLAMALAR (kaynak/buton tıklamaları)",
-            "MEDYA" to "3) MEDYA (m3u8/mpd/mp4/altyazı/video elemanı + istek başlıkları)",
-            "IFRAME" to "4) IFRAME / EMBED adresleri",
-            "XHR_FETCH" to "5) XHR / FETCH istekleri ve yanıtları",
-            "COZULEN" to "6) ÇALIŞMA ANINDA ÇÖZÜLEN VERİLER (atob, AES/CryptoJS, subtle.decrypt+anahtar, JSON.parse, new Function, postMessage, WebSocket...)",
-            "POPUP" to "7) ENGELLENEN POPUP'LAR",
-            "SNAPSHOT" to "8) SAYFA / PLAYER YAPISI (RENDERED HTML, inline JS, player config, global değişkenler, formlar, kart yapısı, kaynak butonları)"
+            "SITE_HARITASI" to "3) SİTE HARİTASI (menü, tür/kategori bağlantıları, tüm başlıklar, bölüm blokları, yol özeti)",
+            "MEDYA" to "4) MEDYA (m3u8/mpd/mp4/altyazı/video elemanı + istek başlıkları)",
+            "ALTYAZI" to "5) ALTYAZI / <track> ETİKETLERİ",
+            "IFRAME" to "6) IFRAME / EMBED adresleri",
+            "XHR_FETCH" to "7) XHR / FETCH istekleri ve yanıtları",
+            "COZULEN" to "8) ÇALIŞMA ANINDA ÇÖZÜLEN VERİLER (atob, AES/CryptoJS, subtle.decrypt+anahtar, JSON.parse, new Function, postMessage, WebSocket...)",
+            "POPUP" to "9) window.open ile AÇILAN PENCERELER",
+            "SNAPSHOT" to "10) SAYFA / PLAYER YAPISI (RENDERED HTML, inline JS, player config, global değişkenler, formlar, kart yapısı, kaynak butonları)"
         )
         for ((k, t) in order) {
             val l = s.list(k)
@@ -474,13 +750,13 @@ class MainActivity : Activity() {
             h("$t [${l.size}]")
             l.forEachIndexed { i, x ->
                 sb.append("\n--- #${i + 1} ---\n").append(x).append("\n")
-                if (k == "XHR_FETCH" || k == "SNAPSHOT" || k == "COZULEN") decSources.add("$k #${i + 1}" to x)
+                if (k == "XHR_FETCH" || k == "SNAPSHOT" || k == "COZULEN" || k == "SITE_HARITASI") decSources.add("$k #${i + 1}" to x)
             }
         }
 
         val navs = s.list("_NAV").take(25)
         if (navs.isNotEmpty()) {
-            h("9) HAM HTML — sunucunun döndürdüğü düz sayfa (CloudStream'in göreceği) [${navs.size}]")
+            h("11) HAM HTML — sunucunun döndürdüğü düz sayfa (CloudStream'in göreceği) [${navs.size}]")
             navs.forEach { u ->
                 val t = http(u, "https://${s.host}/", 400_000)
                 sb.append("\n--- HAM HTML: $u ---\n").append(t).append("\n")
@@ -490,10 +766,10 @@ class MainActivity : Activity() {
 
         val ifs = s.list("_IF").distinct().take(20)
         if (ifs.isNotEmpty()) {
-            h("10) IFRAME / EMBED SAYFALARI (ham HTML) [${ifs.size}]")
+            h("12) IFRAME / EMBED SAYFALARI (ham HTML) [${ifs.size}]")
             ifs.forEach { e ->
                 val p = e.split("\t")
-                val t = http(p[0], p.getOrElse(1) { pageUrl }, 300_000)
+                val t = http(p[0], p.getOrElse(1) { page }, 300_000)
                 sb.append("\n--- IFRAME: ${p[0]} (Referer: ${p.getOrElse(1) { "" }}) ---\n").append(t).append("\n")
                 decSources.add("IFRAME ${p[0]}" to t)
             }
@@ -501,9 +777,9 @@ class MainActivity : Activity() {
 
         val js = s.list("_JS").filter { u -> junkJs.none { u.contains(it, true) } }.take(60)
         if (js.isNotEmpty()) {
-            h("11) JS DOSYALARI (site + player kodları, indirildi) [${js.size}]")
+            h("13) JS DOSYALARI (site + player kodları, indirildi) [${js.size}]")
             js.forEach { u ->
-                val t = http(u, pageUrl, 500_000)
+                val t = http(u, page, 500_000)
                 sb.append("\n--- JS: $u ---\n").append(t).append("\n")
                 decSources.add("JS $u" to t)
             }
@@ -511,14 +787,32 @@ class MainActivity : Activity() {
 
         val pl = s.list("_PL").distinct().take(15)
         if (pl.isNotEmpty()) {
-            h("12) M3U8 / MPD İÇERİKLERİ + ANAHTARLAR (indirildi) [${pl.size}]")
+            h("14) M3U8 / MPD İÇERİKLERİ + ANAHTARLAR + ALTYAZI PLAYLIST'LERİ [${pl.size}]")
             pl.forEach { e ->
                 val p = e.split("\t")
-                val ref = p.getOrElse(1) { pageUrl }
+                val ref = p.getOrElse(1) { page }
                 val r = fetch(p[0], ref, 120_000)
-                val body = if (r.err != null) "İNDİRME HATASI: ${r.err}" else String(r.body, Charsets.UTF_8)
+                val body = if (r.err != null) "İNDİRME HATASI: ${r.err}" else decodeText(r.body)
                 sb.append("\n--- PLAYLIST: ${p[0]} (Referer: $ref) ---\nHTTP ${r.code}\n${r.headers}\n\n$body\n")
                 if (r.err == null) expand(p[0], ref, body, sb)
+            }
+        }
+
+        // Altyazı dosyaları: yakalananlar + metinlerde geçen .vtt/.srt/.ass adresleri
+        val subs = LinkedHashMap<String, String>()
+        s.list("_SUB").forEach { e ->
+            val p = e.split("\t")
+            subs.putIfAbsent(p[0], p.getOrElse(1) { page })
+        }
+        val subRe = Regex("""https?://[^\s"'\\<>()]+?\.(?:vtt|srt|ass|ssa)(?:\?[^\s"'\\<>()]*)?""", RegexOption.IGNORE_CASE)
+        for ((_, text) in decSources) {
+            for (m in subRe.findAll(text.replace("\\/", "/"))) subs.putIfAbsent(m.value, page)
+        }
+        if (subs.isNotEmpty()) {
+            val list = subs.entries.take(25)
+            h("15) ALTYAZI DOSYALARI (içerik indirildi) [${list.size}]")
+            for ((u, ref) in list) {
+                sb.append("\n--- ALTYAZI: $u (Referer: $ref) ---\n").append(http(u, ref, 300_000)).append("\n")
             }
         }
 
@@ -528,13 +822,13 @@ class MainActivity : Activity() {
             if (d.isNotBlank()) dsb.append("\n=== $label ===\n").append(d)
         }
         if (dsb.isNotBlank()) {
-            h("13) STATİK ÇÖZÜLEN VERİLER (packer eval açıldı, base64/hex/unicode/url-encode çözüldü)")
+            h("16) STATİK ÇÖZÜLEN VERİLER (packer eval açıldı, base64/hex/unicode/url-encode çözüldü)")
             sb.append(dsb)
         }
 
         val rq = s.list("ISTEKLER")
         if (rq.isNotEmpty()) {
-            h("14) TÜM AĞ İSTEKLERİ (özet) [${rq.size}]")
+            h("17) TÜM AĞ İSTEKLERİ (özet) [${rq.size}]")
             rq.forEach { sb.append(it).append("\n") }
         }
         return sb.toString()
@@ -581,19 +875,41 @@ class MainActivity : Activity() {
         }
     }
 
+    /** UTF-8 değilse (eski Türkçe altyazılar) windows-1254 olarak çözer. */
+    private fun decodeText(b: ByteArray): String {
+        val head = if (b.size >= 4) b.copyOf(b.size - 4) else b
+        return try {
+            java.nio.charset.Charset.forName("UTF-8").newDecoder()
+                .onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
+                .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT)
+                .decode(java.nio.ByteBuffer.wrap(head))
+            String(b, Charsets.UTF_8)
+        } catch (_: Exception) {
+            try {
+                String(b, charset("windows-1254"))
+            } catch (_: Exception) {
+                String(b, Charsets.ISO_8859_1)
+            }
+        }
+    }
+
     private fun http(u: String, referer: String, max: Int): String {
         val r = fetch(u, referer, max)
         if (r.err != null) return "İNDİRME HATASI: ${r.err}"
-        return "HTTP ${r.code}\n${r.headers}\n\n" + String(r.body, Charsets.UTF_8)
+        return "HTTP ${r.code}\n${r.headers}\n\n" + decodeText(r.body)
     }
 
-    /** Master m3u8'deki anahtarları (hex) ve ilk alt playlistleri indirir. */
+    /** Master m3u8'deki anahtarları (hex), altyazı playlist'lerini ve ilk alt playlistleri indirir. */
     private fun expand(base: String, ref: String, body: String, sb: StringBuilder) {
         var variants = 0
         var segs = 0
         for (line in body.lines()) {
             val l = line.trim()
-            if (l.startsWith("#EXT-X-KEY") || l.startsWith("#EXT-X-SESSION-KEY")) {
+            if (l.startsWith("#EXT-X-MEDIA") && l.contains("SUBTITLES")) {
+                val uri = Regex("URI=\"([^\"]+)\"").find(l)?.groupValues?.get(1) ?: continue
+                val su = try { URL(URL(base), uri).toString() } catch (_: Exception) { continue }
+                sb.append("\n[ALTYAZI PLAYLIST] $su\n").append(http(su, ref, 30_000)).append("\n")
+            } else if (l.startsWith("#EXT-X-KEY") || l.startsWith("#EXT-X-SESSION-KEY")) {
                 val uri = Regex("URI=\"([^\"]+)\"").find(l)?.groupValues?.get(1) ?: continue
                 val ku = try { URL(URL(base), uri).toString() } catch (_: Exception) { continue }
                 val r = fetch(ku, ref, 256)
